@@ -3,3 +3,10 @@ results/
 __pycache__/
 *.pyc
 .venv/
+dist/
+build/
+*.egg-info/
+.coverage
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

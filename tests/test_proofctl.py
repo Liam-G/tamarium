@@ -1,19 +1,22 @@
 """Exercise the boundary between a completed proof and a failed process."""
+
 from __future__ import annotations
 
-import tempfile
-from pathlib import Path
 import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import proofctl
 
 
 def summary(*rows: str) -> str:
-    return "summary of summaries:\nanalyzed: sample.spthy\n\n" + "\n".join("  " + row for row in rows)
+    return "summary of summaries:\nanalyzed: sample.spthy\n\n" + "\n".join(
+        "  " + row for row in rows
+    )
 
 
 class ContractTests(unittest.TestCase):
@@ -21,11 +24,16 @@ class ContractTests(unittest.TestCase):
         source = '''lemma executable: exists-trace "Ex #i. Good()@i"
 lemma forbidden [use_induction]: exists-trace "Ex #i. Bad()@i"
 lemma security: "All #i. Bad()@i ==> F"'''
-        case = {"defines": [], "expect": {"executable": "verified", "forbidden": "falsified", "security": "verified"}}
+        case = {
+            "defines": [],
+            "expect": {"executable": "verified", "forbidden": "falsified", "security": "verified"},
+        }
         proofctl.validate_reference(case, source)
-        for change in ({"defines": ["WEAKEN"]},
-                       {"expect": dict(case["expect"], security="falsified")},
-                       {"expect": dict(case["expect"], missing="falsified")}):
+        for change in (
+            {"defines": ["WEAKEN"]},
+            {"expect": dict(case["expect"], security="falsified")},
+            {"expect": dict(case["expect"], missing="falsified")},
+        ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 proofctl.validate_reference(dict(case, **change), source)
 
@@ -33,11 +41,18 @@ lemma security: "All #i. Bad()@i ==> F"'''
         source = '''// lemma security: exists-trace
 lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
         with self.assertRaises(ValueError):
-            proofctl.validate_reference({"defines": [], "expect": {"security": "falsified"}}, source)
+            proofctl.validate_reference(
+                {"defines": [], "expect": {"security": "falsified"}}, source
+            )
 
     def test_reference_and_negative_results(self):
-        text = summary("executable (exists-trace): verified (4 steps)", "authentication (all-traces): falsified - found trace (9 steps)")
-        passed, actual, errors = proofctl.assess(text, 0, {"executable": "verified", "authentication": "falsified"})
+        text = summary(
+            "executable (exists-trace): verified (4 steps)",
+            "authentication (all-traces): falsified - found trace (9 steps)",
+        )
+        passed, actual, errors = proofctl.assess(
+            text, 0, {"executable": "verified", "authentication": "falsified"}
+        )
         self.assertTrue(passed, errors)
         self.assertEqual(actual["authentication"], "falsified")
 
@@ -53,17 +68,28 @@ lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
         self.assertFalse(proofctl.assess(text, 0, {"authentication": "verified"})[0])
 
     def test_duplicate_summary_fails(self):
-        text = summary("authentication (all-traces): verified (1 steps)", "authentication (all-traces): falsified (1 steps)")
+        text = summary(
+            "authentication (all-traces): verified (1 steps)",
+            "authentication (all-traces): falsified (1 steps)",
+        )
         self.assertFalse(proofctl.assess(text, 0, {"authentication": "verified"})[0])
 
     def test_only_last_summary_counts(self):
-        text = summary("authentication (all-traces): verified (1 steps)") + "\n" + summary("authentication (all-traces): falsified (1 steps)")
+        text = (
+            summary("authentication (all-traces): verified (1 steps)")
+            + "\n"
+            + summary("authentication (all-traces): falsified (1 steps)")
+        )
         self.assertEqual(proofctl.parse_summary(text), {"authentication": "falsified"})
 
     def test_trace_lemma_matching_handles_induction_without_prefix_collisions(self):
-        self.assertTrue(proofctl.graph_matches_lemma("trace_Model_NB_authnon_empty_trace--Receive", "auth"))
+        self.assertTrue(
+            proofctl.graph_matches_lemma("trace_Model_NB_authnon_empty_trace--Receive", "auth")
+        )
         self.assertTrue(proofctl.graph_matches_lemma("trace_Model_NB_auth-Receive", "auth"))
-        self.assertFalse(proofctl.graph_matches_lemma("trace_Model_NB_auth_injective-Receive", "auth"))
+        self.assertFalse(
+            proofctl.graph_matches_lemma("trace_Model_NB_auth_injective-Receive", "auth")
+        )
         self.assertFalse(proofctl.graph_matches_lemma("trace_Model_NB_other-Receive", "auth"))
 
     def test_failed_process_warning_and_timeout_fail(self):
@@ -76,9 +102,16 @@ lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
     def test_report_escapes_untrusted_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            record = {"model": "<script>", "variant": "reference", "passed": False, "actual": {},
-                      "expected": {}, "errors": ["<img onerror='alert(1)'>"], "seconds": 1,
-                      "artifacts": "<artifact>"}
+            record = {
+                "model": "<script>",
+                "variant": "reference",
+                "passed": False,
+                "actual": {},
+                "expected": {},
+                "errors": ["<img onerror='alert(1)'>"],
+                "seconds": 1,
+                "artifacts": "<artifact>",
+            }
             proofctl.write_report(output, [record], {})
             rendered = (output / "index.html").read_text()
             self.assertNotIn("<script>", rendered)
@@ -96,8 +129,17 @@ lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
     def test_trace_viewer_escapes_actions_and_keeps_causal_order_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            graph = {"jgLabel": "<script>", "jgNodes": [{"jgnId": "#a", "jgnType": "isProtocolRule",
-                     "jgnLabel": "<rule>", "jgnMetadata": {"jgnActs": [{"jgnFactShow": "<img onerror=bad>"}]}}]}
+            graph = {
+                "jgLabel": "<script>",
+                "jgNodes": [
+                    {
+                        "jgnId": "#a",
+                        "jgnType": "isProtocolRule",
+                        "jgnLabel": "<rule>",
+                        "jgnMetadata": {"jgnActs": [{"jgnFactShow": "<img onerror=bad>"}]},
+                    }
+                ],
+            }
             (output / "traces.json").write_text(json.dumps({"graphs": [graph]}))
             count, _ = proofctl.trace_viewer(output, render_svg=False)
             self.assertEqual(count, 1)
@@ -128,8 +170,12 @@ lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
             fake = root / "tamarin-prover"
             model = proofctl.load_manifest()[0]
             case = model["cases"][0]
-            output = summary(*(f"{name} ({'exists-trace' if name == 'executable' else 'all-traces'}): verified (1 steps)"
-                               for name in case["expect"]))
+            rows = [
+                f"{name} ({'exists-trace' if name == 'executable' else 'all-traces'}): "
+                "verified (1 steps)"
+                for name in case["expect"]
+            ]
+            output = summary(*rows)
             fake.write_text(f"#!{sys.executable}\nprint({output!r})\n")
             fake.chmod(0o755)
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ.get("PATH", ""))
@@ -144,13 +190,17 @@ lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "parts").mkdir()
-            (root / "main.spthy").write_text('/* #include "missing" */\n#include "parts/rules.spthy"\n')
+            (root / "main.spthy").write_text(
+                '/* #include "missing" */\n#include "parts/rules.spthy"\n'
+            )
             (root / "parts/rules.spthy").write_text('#include "more.spthy"\n')
-            (root / "parts/more.spthy").write_text('rule Example: [] --> []\n')
+            (root / "parts/more.spthy").write_text("rule Example: [] --> []\n")
             with patch.object(proofctl, "ROOT", root):
                 source, hashes = proofctl.snapshot_sources(root / "main.spthy", root / "out")
             self.assertEqual(len(hashes), 3)
-            self.assertEqual((source.parent / "parts/more.spthy").read_text(), 'rule Example: [] --> []\n')
+            self.assertEqual(
+                (source.parent / "parts/more.spthy").read_text(), "rule Example: [] --> []\n"
+            )
             (root / "parts/more.spthy").write_text("changed")
             self.assertNotEqual((source.parent / "parts/more.spthy").read_text(), "changed")
 
@@ -159,7 +209,7 @@ lemma security /* exists-trace */: "All #i. Bad()@i ==> F"'''
             root = Path(tmp)
             source = root / "main.spthy"
             with patch.object(proofctl, "ROOT", root):
-                for directive in ('#include "../outside.spthy"', '#include <unknown>'):
+                for directive in ('#include "../outside.spthy"', "#include <unknown>"):
                     source.write_text(directive)
                     with self.assertRaises(ValueError):
                         proofctl.snapshot_sources(source, root / "out")

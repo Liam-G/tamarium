@@ -30,6 +30,16 @@
           "must_break": ["recipient_binding", "secret_stays_secret"]
         }
       ]
+    },
+    "oauth-pkce": {
+      "witnesses": ["executable"],
+      "experiments": [
+        {
+          "id": "remove-pkce-verifier-check",
+          "remove_action": {"rule": "AS_Redeem_Token", "predicate": "Eq", "contains_function": "h"},
+          "must_break": ["pkce_code_interception", "token_secrecy_for_honest_session"]
+        }
+      ]
     }
   }
 }

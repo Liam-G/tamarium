@@ -1,0 +1,95 @@
+theory OAuth2_PKCE_Code_Interception
+begin
+
+// Realistic OAuth 2.0 Authorization Code + PKCE (RFC 7636) symbolic model.
+//
+// Threat model:
+// - Public client (no client secret) with a confidential TLS channel to the
+//   Authorization Server's Token Endpoint (modeled by linear facts
+//   ToTokenEndpoint / TokenResponse for 'honest').
+// - The authorization request and redirect callback traverse an attacker-
+//   observable user-agent/OS channel (modeled with Out/In), so an attacker can
+//   observe the code_challenge and intercept the issued authorization code.
+// - The attacker can also call the Authorization Server's Token Endpoint
+//   directly (modeled via Attacker_Send_Token_Request / Attacker_Receive_Token).
+// - Ideal one-way hash h/1 models S256 (SHA-256) code_challenge derivation.
+// - Without PKCE verification (OMIT_PKCE_CHECK), an attacker who intercepts an
+//   honest client's authorization code can redeem it for an access token.
+builtins: hashing
+
+rule Client_Start_Auth:
+  [ Fr(~cid), Fr(~verifier) ]
+  --[ ClientStarted(~cid, h(~verifier)) ]->
+  [ ClientPending(~cid, ~verifier, h(~verifier)), Out(<~cid, h(~verifier)>) ]
+
+rule AS_Issue_Code:
+  [ In(<cid, challenge>), Fr(~code) ]
+  --[ CodeIssued(cid, ~code, challenge) ]->
+  [ ASIssuedCode(~code, cid, challenge), Out(<cid, ~code>) ]
+
+rule Client_Send_Token_Request:
+  [ ClientPending(cid, verifier, challenge), In(<cid, code>) ]
+  --[ ClientRedeemed(cid, code) ]->
+  [ ToTokenEndpoint('honest', cid, code, verifier) ]
+
+rule Attacker_Send_Token_Request:
+  [ In(<cid, code, verifier>) ]
+  --[ AttackerTried(cid, code) ]->
+  [ ToTokenEndpoint('attacker', cid, code, verifier) ]
+
+#ifdef OMIT_PKCE_CHECK
+rule AS_Redeem_Token:
+  [ ASIssuedCode(code, cid, challenge),
+    ToTokenEndpoint(requester, cid, code, verifier),
+    Fr(~token) ]
+  --[ TokenIssued(requester, cid, code, ~token) ]->
+  [ TokenResponse(requester, cid, ~token) ]
+#else
+rule AS_Redeem_Token:
+  [ ASIssuedCode(code, cid, challenge),
+    ToTokenEndpoint(requester, cid, code, verifier),
+    Fr(~token) ]
+  --[ Eq(h(verifier), challenge), TokenIssued(requester, cid, code, ~token) ]->
+  [ TokenResponse(requester, cid, ~token) ]
+#endif
+
+rule Client_Receive_Token:
+  [ TokenResponse('honest', cid, token) ]
+  --[ ClientGotToken(cid, token) ]->
+  []
+
+rule Attacker_Receive_Token:
+  [ TokenResponse('attacker', cid, token) ]
+  --[ AttackerGotToken(cid, token) ]->
+  [ Out(token) ]
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+lemma executable: exists-trace
+  "Ex cid code challenge token #i #j #k #m.
+    ClientStarted(cid, challenge)@i &
+    CodeIssued(cid, code, challenge)@j &
+    TokenIssued('honest', cid, code, token)@k &
+    ClientGotToken(cid, token)@m &
+    i < j & j < k & k < m"
+
+lemma token_requires_code_issuance:
+  "All requester cid code token #i.
+    TokenIssued(requester, cid, code, token)@i ==>
+    (Ex challenge #j. CodeIssued(cid, code, challenge)@j & j < i)"
+
+lemma pkce_code_interception:
+  "All cid challenge code token #i #j #k.
+    ClientStarted(cid, challenge)@i &
+    CodeIssued(cid, code, challenge)@j &
+    TokenIssued('attacker', cid, code, token)@k ==> F"
+
+lemma token_secrecy_for_honest_session:
+  "All cid challenge code requester token #i #j #k.
+    ClientStarted(cid, challenge)@i &
+    CodeIssued(cid, code, challenge)@j &
+    TokenIssued(requester, cid, code, token)@k ==>
+    not (Ex #m. K(token)@m)"
+
+end

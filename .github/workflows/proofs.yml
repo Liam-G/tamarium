@@ -5,34 +5,66 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 tools/bootstrap.py
-      - run: python3 -m unittest discover -s tests -v
-      - run: python3 proofctl.py prove --jobs 2 --timeout 60 --output results/ci-proofs
-      - run: python3 proofctl.py audit --jobs 1 --timeout 60
-      - run: python3 proofctl.py verify-evidence results/ci-proofs/report.json
-      - name: Export CI test results
-        if: always() && hashFiles('results/ci-proofs/report.json') != ''
-        run: python3 proofctl.py junit results/ci-proofs/report.json --output results/junit.xml
-      - name: Exercise separate project
+      - name: Install package and dev dependencies
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -e '.[dev]'
+      - name: Lint and format check
         run: |
-          python3 proofctl.py init results/example-project --example replay
-          python3 proofctl.py prove --project results/example-project --jobs 1 --timeout 60 --output results/external-proofs
-          python3 proofctl.py verify-evidence results/external-proofs/report.json
+          ruff check .
+          ruff format --check .
+      - name: Static type check
+        run: mypy src
+      - name: Run unit tests
+        run: |
+          pytest
+          python3 -m unittest discover -s tests -v
+      - name: Validate manifest via both entry points
+        run: |
+          tamarium validate
+          python3 proofctl.py validate
+      - name: Bootstrap pinned proof tools
+        run: python3 tools/bootstrap.py
+      - name: Run proof contracts
+        run: tamarium prove --jobs 2 --timeout 60 --output results/ci-proofs
+      - name: Run mutation audit
+        run: tamarium audit --jobs 1 --timeout 60 --output results/ci-audit
+      - name: Verify proof and mutation audit evidence
+        run: |
+          tamarium verify-evidence results/ci-proofs/report.json
+          tamarium verify-evidence results/ci-audit/assurance.json
+      - name: Export JUnit and SARIF 2.1.0 reports
+        if: always() && hashFiles('results/ci-proofs/report.json') != ''
+        run: |
+          tamarium junit results/ci-proofs/report.json --output results/junit.xml
+          tamarium sarif results/ci-proofs/report.json --output results/proofs.sarif
+          if [ -f results/ci-audit/assurance.json ]; then
+            tamarium sarif results/ci-audit/assurance.json --output results/audit.sarif
+          fi
+      - name: Exercise separate project (replay and pkce)
+        run: |
+          tamarium init results/example-replay --example replay
+          tamarium prove --project results/example-replay --jobs 1 --timeout 60 --output results/external-replay
+          tamarium verify-evidence results/external-replay/report.json
+          tamarium init results/example-pkce --example pkce
+          tamarium prove --project results/example-pkce --jobs 1 --timeout 60 --output results/external-pkce
+          tamarium verify-evidence results/external-pkce/report.json
       - name: Check report comparison
         run: |
-          python3 proofctl.py prove --jobs 2 --timeout 60 --output results/ci-repeat
-          python3 proofctl.py compare results/ci-proofs/report.json results/ci-repeat/report.json --output results/comparison.json
+          tamarium prove --jobs 2 --timeout 60 --output results/ci-repeat
+          tamarium compare results/ci-proofs/report.json results/ci-repeat/report.json --output results/comparison.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: synthetic-proof-evidence
+          name: tamarium-proof-evidence
           path: |
             results/ci-proofs/
+            results/ci-audit/
             results/junit.xml
+            results/proofs.sarif
+            results/audit.sarif
             results/comparison.json

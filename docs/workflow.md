@@ -2,15 +2,19 @@
 
 Use Tamarium when a Tamarin theory is already useful and you want to notice
 changes to its behavior. Prover installation is required for `prove` and `audit`;
-initialization, manifest validation, report comparison, JUnit export, and evidence
-verification do not invoke the prover.
+initialization, manifest validation, report comparison, JUnit export, SARIF 2.1.0
+export, and evidence verification do not invoke the prover.
+
+All commands below can be invoked as `tamarium ...`, `proofctl ...`, or
+`python3 proofctl.py ...`.
 
 ## Start with a contract
 
-`python3 proofctl.py init ../my-models --example message` creates a small project.
-Run commands from the Tamarium checkout with `--project ../my-models`.
-Installed tools are searched first in the selected project, then in the runner's
-checkout, then on `PATH`. Versions must match the project's `toolchain.json`.
+`tamarium init ../my-models --example pkce` (or `message`, `replay`, `secrecy`)
+creates a standalone starter project. Run commands with `--project ../my-models`
+(or `cd ../my-models` and run `tamarium ...` directly). Installed tools are
+searched first in the selected project, then in the runner's checkout, then on
+`PATH`. Versions must match the project's `toolchain.json`.
 
 Edit the model and describe every expected lemma in `suite.json`:
 
@@ -38,16 +42,11 @@ a `reference` case and an `executable` witness expected to verify in every case.
 Reference cases use no definitions and require verified safety properties.
 Explicitly unreachable exists-trace controls may be expected to falsify.
 
-All lemmas declared directly in a theory must appear in every case's expectation
-map. Keep includes for supporting rules/functions; the manifest reader currently
-does not discover lemma declarations in included files. The evidence snapshot
-retains transitive relative includes and rejects paths outside the project.
-
 Validate before invoking Tamarin:
 
 ```sh
-python3 proofctl.py validate --project ../my-models
-python3 proofctl.py prove --project ../my-models --jobs 2 --timeout 60 --output ../my-models/results/before
+tamarium validate --project ../my-models
+tamarium prove --project ../my-models --jobs 2 --timeout 60 --output ../my-models/results/before
 ```
 
 Each selected case has its own timeout, including derivation checks and artifact
@@ -58,22 +57,13 @@ has `complete: false` and fails. Output directories must be new.
 
 After editing, run into `results/after`, then compare the two `report.json` files.
 The baseline must be complete and passing. Exit zero means case coverage,
-expected results, actual results, lemma formula fingerprints and recorded quantifiers are unchanged, and the
-current report passes. Added/removed cases and any of those changes exit one.
-Invalid reports or an unusable baseline exit two.
+expected results, actual results, lemma formula fingerprints and recorded
+quantifiers are unchanged, and the current report passes. Added/removed cases
+and any of those changes exit one. Invalid reports or an unusable baseline exit two.
 
 ```sh
-python3 proofctl.py compare ../my-models/results/before/report.json ../my-models/results/after/report.json --output comparison.json
+tamarium compare ../my-models/results/before/report.json ../my-models/results/after/report.json --output comparison.json
 ```
-
-The JSON comparison also lists input changes and a tool-change indicator.
-These are informational: source edits that preserve outcomes do not fail this
-comparison. Formula fingerprints flag changed claim text even if its name and
-verified status stay the same. They are textual checks, so whitespace edits
-inside a formula also request review. Older reports without fingerprints remain
-readable; comparing them to new reports flags the missing fingerprint field.
-The command does not check semantic equivalence of theories, proof scripts or
-graph structure; review model diffs as well.
 
 ## Check claim sensitivity
 
@@ -83,42 +73,41 @@ that must fail when a selected action is removed:
 ```json
 {
   "schema": 1,
-  "models": {"synthetic-message": {
+  "models": {"oauth-pkce": {
     "witnesses": ["executable"],
     "experiments": [{
-      "id": "remove-signature-check",
-      "remove_action": {"rule": "Receive", "predicate": "Eq", "contains_function": "verify"},
-      "must_break": ["message_authentication"]
+      "id": "remove-pkce-verifier-check",
+      "remove_action": {"rule": "AS_Redeem_Token", "predicate": "Eq", "contains_function": "h"},
+      "must_break": ["pkce_code_interception", "token_secrecy_for_honest_session"]
     }]
   }}
 }
 ```
 
-`python3 proofctl.py audit --project ../my-models` first proves the reference,
-removes exactly one selected action from its closed theory, discards existing
-proof scripts, and reruns the obligations. Ambiguous selections fail. Surviving
-mutations, blocked executions, partially detected targets and inconclusive
-searches all fail the selected policy gate. The receipt retains the exact diff.
-This tests selected claims' sensitivity; it cannot establish model fidelity or
-exhaustive mutation coverage. An `assurance.json` policy is optional for projects
-that run only proof contracts.
+`tamarium audit --project ../my-models --output ../my-models/results/audit`
+first proves the reference, removes exactly one selected action from its closed
+theory, discards existing proof scripts, and reruns the obligations. Ambiguous
+selections fail. Surviving mutations, blocked executions, partially detected
+targets and inconclusive searches all fail the selected policy gate.
 
-## Export and check evidence
+## Export and verify evidence
 
-`junit REPORT --output FILE` exports one test per case and failing placeholders
-for expected cases that did not finish. An expected falsified security property
-in a deliberately weakened case passes when the contract matches and the
-required counterexample was exported. JUnit export exits one for failed or
-incomplete reports and two for malformed reports.
-
-`verify-evidence REPORT` checks retained evidence without running a prover.
-It exits zero for consistent evidence, one for missing/altered/incomplete
-evidence, and two for a malformed report. A complete report can describe a
-failed contract and still have consistent evidence: integrity and property
-success are separate checks. A timed-out case normally lacks completed proof
-artifacts and therefore fails evidence verification.
+- `tamarium junit REPORT --output FILE` exports one test per case and failing
+  placeholders for expected cases that did not finish.
+- `tamarium sarif REPORT --output FILE` exports SARIF 2.1.0 for **either** a
+  proof report (`report.json`) or a mutation audit receipt (`assurance.json` /
+  `audit.json`), mapping failed contracts, timeouts, incomplete analyses,
+  warnings, and non-detected mutants to source `.spthy` files and line numbers
+  for GitHub Code Scanning.
+- `tamarium verify-evidence REPORT` checks retained evidence offline for
+  **either** a proof report or a mutation audit receipt:
+  - Proof reports: verifies source/metadata/artifact SHA-256 hashes, case
+    declarations, prover summary replay, and required execution/counterexample
+    traces.
+  - Mutation audit receipts: verifies top-level and per-case metadata hashes,
+    baseline evidence, transformation before/after hashes (`baseline-reset.spthy`
+    and `input.spthy`), mutated execution logs and traces, recomputed mutation
+    classifications, and expected mutation kill outcomes (`detected`).
 
 Receipts are unsigned. Keep an independently trusted copy or hash if you need
-to detect deliberate rewriting of both artifacts and receipts. Paths in evidence
-must stay within their case directory; source snapshots use relative project
-paths. HTML views are generated conveniences rather than hashed proof artifacts.
+to detect deliberate rewriting of both artifacts and receipts.

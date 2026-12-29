@@ -24,6 +24,14 @@
         {"id": "reference", "defines": [], "expect": {"executable": "verified", "recipient_binding": "verified", "secret_stays_secret": "verified"}},
         {"id": "omit-recipient-check", "defines": ["OMIT_RECIPIENT_CHECK"], "expect": {"executable": "verified", "recipient_binding": "falsified", "secret_stays_secret": "falsified"}}
       ]
+    },
+    {
+      "id": "oauth-pkce",
+      "path": "protocols/examples/pkce_oauth.spthy",
+      "cases": [
+        {"id": "reference", "defines": [], "expect": {"executable": "verified", "token_requires_code_issuance": "verified", "pkce_code_interception": "verified", "token_secrecy_for_honest_session": "verified"}},
+        {"id": "omit-pkce-check", "defines": ["OMIT_PKCE_CHECK"], "expect": {"executable": "verified", "token_requires_code_issuance": "verified", "pkce_code_interception": "falsified", "token_secrecy_for_honest_session": "falsified"}}
+      ]
     }
   ]
 }
