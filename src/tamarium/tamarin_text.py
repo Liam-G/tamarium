@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 
 def code_mask(source: str, *, strings: bool = False) -> str:
     """Keep offsets while masking nested comments and optionally quoted terms."""
@@ -54,3 +57,29 @@ def code_mask(source: str, *, strings: bool = False) -> str:
     if depth or quote:
         raise ValueError("Unterminated comment or quoted text")
     return "".join(result)
+
+
+def active_code(source: str, defines: Iterable[str]) -> str:
+    """Mask comments, quoted terms and inactive preprocessor branches, keeping offsets.
+
+    A condition other than a single name is not evaluated: both its branches stay.
+    """
+    names = set(defines)
+    conditions: list[bool | None] = []
+    lines: list[str] = []
+    for line in code_mask(source, strings=True).split("\n"):
+        active = False not in conditions
+        directive = re.match(r"\s*#(ifdef|ifndef|else|endif|define)\b\s*(.*?)\s*$", line)
+        if directive:
+            word, argument = directive.groups()
+            if word in ("ifdef", "ifndef"):
+                simple = re.fullmatch(r"\w+", argument) is not None
+                conditions.append((argument in names) == (word == "ifdef") if simple else None)
+            elif word == "define":
+                names.update([argument] if active else [])
+            elif conditions:
+                condition = conditions.pop()
+                if word == "else":
+                    conditions.append(None if condition is None else not condition)
+        lines.append(line if active and not directive else " " * len(line))
+    return "\n".join(lines)

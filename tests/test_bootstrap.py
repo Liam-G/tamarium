@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from tamarium import bootstrap, proofctl
@@ -94,6 +96,52 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Linux x86_64", err.getvalue())
         self.assertIn("./scripts/run-in-docker.sh prove", err.getvalue())
+
+    def test_check_and_doctor_search_the_same_directories(self) -> None:
+        """Tools in .tools must count, before PATH, and Homebrew counts for both on macOS."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            searched: list[str] = []
+            environments: list[dict[str, str]] = []
+
+            def fake_which(name: str, path: str | None = None) -> str | None:
+                assert path is not None
+                searched.append(path)
+                return f"/tools/{name}"
+
+            def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                environments.append(kwargs["env"])
+                return _fake_completed("1.12.0" if "tamarin" in cmd[0] else "3.5.1")
+
+            for system in ("Linux", "Darwin"):
+                with (
+                    self.subTest(system=system),
+                    patch.dict("os.environ", {"PATH": "/on/path"}),
+                    patch("sys.stdout", io.StringIO()),
+                ):
+                    code = bootstrap.install(
+                        root,
+                        system=system,
+                        machine="x86_64",
+                        check_only=True,
+                        which_fn=fake_which,
+                        run_fn=fake_run,
+                    )
+                    self.assertEqual(code, 0)
+                    with (
+                        patch.object(proofctl, "ROOT", root),
+                        patch("platform.system", return_value=system),
+                    ):
+                        doctor = proofctl.tool_env()
+                    self.assertEqual(set(searched), {doctor["PATH"]})
+                    self.assertEqual(environments[-1]["PATH"], doctor["PATH"])
+                    entries = doctor["PATH"].split(":")
+                    self.assertEqual(
+                        entries[:2], [str(root / ".tools/bin"), str(root / ".tools/maude")]
+                    )
+                    self.assertIn("/on/path", entries)
+                    self.assertEqual("/opt/homebrew/bin" in entries, system == "Darwin")
+                    searched.clear()
 
     def test_dockerfile_and_docker_script_exist(self) -> None:
         dockerfile = proofctl.CODE_ROOT / "Dockerfile"

@@ -1,88 +1,84 @@
 name: Release
+# A pushed tag builds the package and creates a GitHub Release. PyPI is separate: it
+# runs on a tag when the repository variable PYPI_PUBLISH is "true", or by hand for
+# an existing tag. Both upload the files built in the same run.
 on:
   push:
-    tags:
-      - 'v*'
-  # Publishes the files of an existing GitHub Release to PyPI, without retagging.
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of the existing GitHub Release to publish to PyPI (e.g. v0.2.1)
+        description: Existing release tag to publish to PyPI, for example v0.2.1
         required: true
-        type: string
-
 permissions:
   contents: read
-
 env:
-  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-
+  TAG: ${{ inputs.tag || github.ref_name }}
 jobs:
   build:
-    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
         with:
-          python-version: '3.12'
-      - name: Install build and check tools
-        run: python3 -m pip install --upgrade pip build twine
-      - name: Build sdist and wheel
-        run: python3 -m build
-      - name: Check distribution metadata
-        run: twine check dist/*
-      - name: Check that the tag equals the package version
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Check that the tag matches the package version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
           if [[ -z "$version" || "$TAG" != "v$version" ]]; then
             echo "::error::Tag '$TAG' does not match package version '$version'"
             exit 1
           fi
-      - run: cd dist && sha256sum -- * > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - name: Run the built wheel in a clean environment
+        run: |
+          python -m venv "${RUNNER_TEMP}/wheel"
+          "${RUNNER_TEMP}/wheel/bin/pip" install --quiet dist/*.whl
+          test "$("${RUNNER_TEMP}/wheel/bin/tamarium" --version)" = "tamarium ${TAG#v}"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
+          if-no-files-found: error
 
   github-release:
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
+      - run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$TAG" dist/* --verify-tag --generate-notes
+        run: gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --generate-notes
 
-  # Runs only when the repository variable PYPI_PUBLISH is 'true'.
-  pypi-publish:
-    needs: github-release
-    if: >-
-      !cancelled() && vars.PYPI_PUBLISH == 'true' &&
-      (github.event_name == 'workflow_dispatch' || needs.github-release.result == 'success')
+  publish-pypi:
+    if: github.event_name == 'workflow_dispatch' || vars.PYPI_PUBLISH == 'true'
+    needs: build
     runs-on: ubuntu-24.04
-    environment:
-      name: pypi
-      url: https://pypi.org/p/tamarium
+    environment: pypi
     permissions:
-      contents: read
       id-token: write
     steps:
-      - name: Download and verify the GitHub Release files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release download "$TAG" --dir dist
-          cd dist
-          sha256sum --check --strict SHA256SUMS
-          rm SHA256SUMS
-          test -f "tamarium-${TAG#v}-py3-none-any.whl"
-          test -f "tamarium-${TAG#v}.tar.gz"
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1

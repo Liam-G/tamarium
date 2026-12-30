@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -24,6 +25,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 _REPO_CANDIDATE = PACKAGE_ROOT.parents[1] if len(PACKAGE_ROOT.parents) >= 2 else PACKAGE_ROOT
 CODE_ROOT = _REPO_CANDIDATE if (_REPO_CANDIDATE / "suite.json").is_file() else PACKAGE_ROOT
 ROOT = CODE_ROOT
+
+HOMEBREW_PATHS: tuple[str, ...] = ("/opt/homebrew/bin", "/usr/local/bin")
 
 INPUT_NAMES: tuple[str, ...] = (
     "suite.json",
@@ -84,11 +87,17 @@ CASE_KINDS: dict[str, str] = {
 
 
 def default_project_root() -> Path:
-    """Choose the current working directory if it is a Tamarium project, else CODE_ROOT."""
-    cwd = Path.cwd()
-    if (cwd / "suite.json").is_file():
-        return cwd
-    return CODE_ROOT
+    """Choose the current working directory if it is a Tamarium project, else the checkout.
+
+    An installed package has no checkout to fall back to.
+    """
+    for candidate in (Path.cwd(), CODE_ROOT):
+        if (candidate / "suite.json").is_file():
+            return candidate
+    raise ValueError(
+        f"No Tamarium project in {Path.cwd()} (no suite.json). Create one with "
+        "'tamarium init DIRECTORY', or select one with '--project DIRECTORY'."
+    )
 
 
 def validate_reference(case: dict[str, Any], source: str) -> None:
@@ -251,13 +260,15 @@ def assess(
     return not errors, actual, errors
 
 
-def tool_env() -> dict[str, str]:
+def tool_env(project: Path | None = None, system: str | None = None) -> dict[str, str]:
+    """Environment in which every command, `bootstrap --check` included, finds the tools."""
     env = dict(os.environ)
-    locations = list(dict.fromkeys([ROOT, CODE_ROOT]))
+    locations = list(dict.fromkeys([project or ROOT, CODE_ROOT]))
     tool_dirs = [
         str(base / folder) for base in locations for folder in (".tools/bin", ".tools/maude")
     ]
-    env["PATH"] = os.pathsep.join([*tool_dirs, env.get("PATH", "")])
+    homebrew = HOMEBREW_PATHS if (system or platform.system()) == "Darwin" else ()
+    env["PATH"] = os.pathsep.join([*tool_dirs, env.get("PATH", os.defpath), *homebrew])
     binary = shutil.which("maude", path=env["PATH"])
     if binary and (Path(binary).resolve().parent / "prelude.maude").is_file():
         env["MAUDE_LIB"] = str(Path(binary).resolve().parent)
@@ -271,7 +282,8 @@ def tool_versions(env: dict[str, str]) -> dict[str, str]:
         binary = shutil.which(executable, path=env["PATH"])
         if not binary:
             raise ValueError(
-                "Missing proof tools. Run: python3 tools/bootstrap.py (or tamarium bootstrap)"
+                f"Missing proof tools. Run: tamarium bootstrap --project '{ROOT}' "
+                "(or python3 tools/bootstrap.py in a checkout)"
             )
         version = subprocess.run(
             [executable, "--version"],
@@ -624,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
         "--project",
         type=Path,
         default=None,
-        help="Project containing suite.json and protocols/ (default: cwd or package root)",
+        help="Project containing suite.json and protocols/ (default: cwd or source checkout)",
     )
     args = parser.parse_args(argv)
     try:
