@@ -3,13 +3,23 @@ on:
   push:
     tags:
       - 'v*'
+  # Publishes the files of an existing GitHub Release to PyPI, without retagging.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the existing GitHub Release to publish to PyPI (e.g. v0.2.1)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
 jobs:
   build:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -22,30 +32,21 @@ jobs:
         run: python3 -m build
       - name: Check distribution metadata
         run: twine check dist/*
+      - name: Check that the tag equals the package version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [[ -z "$version" || "$TAG" != "v$version" ]]; then
+            echo "::error::Tag '$TAG' does not match package version '$version'"
+            exit 1
+          fi
+      - run: cd dist && sha256sum -- * > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
 
-  publish-pypi:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    environment:
-      name: pypi
-      url: https://pypi.org/p/tamarium
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
-
   github-release:
-    needs: [build, publish-pypi]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -54,7 +55,34 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$TAG" dist/* --verify-tag --generate-notes
+
+  # Runs only when the repository variable PYPI_PUBLISH is 'true'.
+  pypi-publish:
+    needs: github-release
+    if: >-
+      !cancelled() && vars.PYPI_PUBLISH == 'true' &&
+      (github.event_name == 'workflow_dispatch' || needs.github-release.result == 'success')
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tamarium
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download and verify the GitHub Release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release download "$TAG" --dir dist
+          cd dist
+          sha256sum --check --strict SHA256SUMS
+          rm SHA256SUMS
+          test -f "tamarium-${TAG#v}-py3-none-any.whl"
+          test -f "tamarium-${TAG#v}.tar.gz"
+      - uses: pypa/gh-action-pypi-publish@release/v1
