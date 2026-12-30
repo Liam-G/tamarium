@@ -140,6 +140,18 @@ class DockerRunnerTests(unittest.TestCase):
         # podman's docker command rejects this template.
         self.assertNotIn("--user", self.docker_arguments("", info_status=125))
 
+    def test_a_relative_workspace_is_a_directory_and_not_a_volume(self) -> None:
+        stub = """[[ "$1" == run ]] && printf '%s ' "$@"; exit 0"""
+        runner = str(ROOT / "scripts/run-in-docker.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "models").mkdir()
+            result = run(f"'{runner}'", root, {"docker": stub}, TAMARIUM_WORKSPACE="models")
+            self.assertIn(f"-v {root}/models:/workspace ", result.stdout)
+            result = run(f"'{runner}'", root, {"docker": stub}, TAMARIUM_WORKSPACE="missing")
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("not a directory: missing", result.stderr)
+
 
 class InstalledLayoutTests(unittest.TestCase):
     """A wheel has no suite.json next to the package, only bundled templates."""

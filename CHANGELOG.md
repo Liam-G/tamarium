@@ -17,7 +17,7 @@ First tagged release; 0.2.0 was never tagged or published.
 - An installed wheel failed outside a project with a message about a missing `suite.json` in `site-packages`, and `tamarium bootstrap` installed the proof tools there. Commands now explain how to create or select a project, and bootstrap reports download and file errors without a traceback.
 - `tamarium bootstrap --check` ignored tools installed in `.tools/`, and on macOS it accepted Homebrew tools that `doctor` and `prove` then did not find. All commands now search the same directories.
 - SARIF results for mutants could point to a rule in an `#ifdef` branch that was not proved, or to a rule inside a comment.
-- `scripts/run-in-docker.sh` left results owned by root.
+- `scripts/run-in-docker.sh` left results owned by root, and mounted an empty volume when `TAMARIUM_WORKSPACE` was a relative path.
 - The README told readers to run `pip install tamarium`, but the package is not on PyPI.
 
 ### Changed

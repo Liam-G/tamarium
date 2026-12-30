@@ -15,6 +15,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 IMAGE_NAME="${TAMARIUM_DOCKER_IMAGE:-tamarium:local}"
 WORKSPACE_DIR="${TAMARIUM_WORKSPACE:-$(pwd)}"
+# Docker takes a relative path for the name of a volume, and creates a missing directory as root.
+if ! WORKSPACE_DIR="$(CDPATH='' cd -- "${WORKSPACE_DIR}" 2>/dev/null && pwd)"; then
+  echo "tamarium: TAMARIUM_WORKSPACE is not a directory: ${TAMARIUM_WORKSPACE:-}" >&2
+  exit 1
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "tamarium: docker is not installed or not on PATH." >&2
