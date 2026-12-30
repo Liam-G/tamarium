@@ -30,8 +30,17 @@ if [[ $# -eq 0 ]]; then
   set -- doctor
 fi
 
+# Without this, results in the workspace would belong to root. A rootless engine
+# already maps the container's root to the calling user.
+user_args=()
+if security="$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" &&
+  [[ "${security}" != *rootless* ]]; then
+  user_args=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
+fi
+
 exec docker run --rm \
   --platform linux/amd64 \
+  ${user_args[@]+"${user_args[@]}"} \
   -v "${WORKSPACE_DIR}:/workspace" \
   -w /workspace \
   "${IMAGE_NAME}" \

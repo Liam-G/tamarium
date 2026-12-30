@@ -11,7 +11,7 @@ computational, side-channel, guessing, or parser guarantees.
 | `message` | Acceptance requires a prior honest signed message | Omit signature verification | Remove verification action |
 | `replay` | Signed reply matches the current fresh challenge | Retain signature verification but omit nonce matching | Remove nonce equality |
 | `secrecy` | Encrypt secrets only to the configured recipient | Accept an attacker-selected encryption key | Remove recipient-key equality |
-| `pkce` | Only the honest client holding `code_verifier` can redeem an intercepted authorization code | Omit PKCE hash verification at the Token Endpoint | Remove `Eq(h(verifier), challenge)` |
+| `pkce` | A code issued for the honest client's challenge cannot be redeemed by the attacker | Omit PKCE hash verification at the Token Endpoint | Remove `Eq(h(verifier), challenge)` |
 
 ## Synthetic models
 
@@ -54,6 +54,30 @@ for public clients (such as mobile and desktop apps without a client secret):
   `Eq(h(verifier), challenge)` from `AS_Redeem_Token`), `token_requires_code_issuance`
   still holds while `pkce_code_interception` and `token_secrecy_for_honest_session`
   both falsify with concrete code-interception attack traces.
+
+### What the PKCE lemmas do not cover
+
+`pkce_code_interception` and `token_secrecy_for_honest_session` apply only when the
+code was issued for the challenge that the honest client created: both require
+`ClientStarted(cid, challenge)` and `CodeIssued(cid, code, challenge)` with the same
+`challenge`. They say nothing about an attacker that **replaces the challenge**:
+
+1. The attacker observes the honest `cid` in the authorization request.
+2. It sends `<cid, h(v)>` to the Authorization Server, with a verifier `v` of its own.
+   `AS_Issue_Code` accepts any challenge that arrives from the network.
+3. It receives a code issued for `cid` and redeems it with `v`, which passes
+   `Eq(h(verifier), challenge)`.
+
+The attacker then holds a token issued for the honest `cid`, and all four lemmas
+still hold. This follows from reading the rules. No lemma states it, so no proof run
+reports it.
+
+A passing `pkce` example therefore means that PKCE stops the redemption of a code
+intercepted from the honest client's own request. It does not mean that an attacker
+cannot obtain a token for that client or session. Against a changed authorization
+request, a deployment needs integrity protection for the request itself, such as
+pushed authorization requests (RFC 9126) or signed request objects (RFC 9101). The
+model represents neither, and it does not model user login or consent.
 
 All four mutation experiments start from a proved reference and independently
 remove one check from the completed theory. A successful audit requires every

@@ -40,10 +40,15 @@ jobs:
       - name: Export JUnit and SARIF 2.1.0 reports
         if: always() && hashFiles('results/ci-proofs/report.json') != ''
         run: |
-          tamarium junit results/ci-proofs/report.json --output results/junit.xml
-          tamarium sarif results/ci-proofs/report.json --output results/proofs.sarif
+          # Exit code 1 only repeats that the report records a failure: export the others too.
+          export_report() {
+            tamarium "$1" "$2" --output "$3" || [ $? -eq 1 ] || return 2
+            test -s "$3"
+          }
+          export_report junit results/ci-proofs/report.json results/junit.xml
+          export_report sarif results/ci-proofs/report.json results/proofs.sarif
           if [ -f results/ci-audit/assurance.json ]; then
-            tamarium sarif results/ci-audit/assurance.json --output results/audit.sarif
+            export_report sarif results/ci-audit/assurance.json results/audit.sarif
           fi
       - name: Exercise separate project (replay and pkce)
         run: |

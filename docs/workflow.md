@@ -13,8 +13,13 @@ All commands below can be invoked as `tamarium ...`, `proofctl ...`, or
 `tamarium init ../my-models --example pkce` (or `message`, `replay`, `secrecy`)
 creates a standalone starter project. Run commands with `--project ../my-models`
 (or `cd ../my-models` and run `tamarium ...` directly). Installed tools are
-searched first in the selected project, then in the runner's checkout, then on
-`PATH`. Versions must match the project's `toolchain.json`.
+searched first in the selected project's `.tools/`, then in the runner's checkout,
+then on `PATH`, and on macOS last in the Homebrew directories. `bootstrap --check`,
+`doctor`, `prove` and `audit` all use this order. Versions must match the project's
+`toolchain.json`.
+
+`tamarium bootstrap` installs into the `.tools/` directory of the project. Outside a
+project, name one with `--project`; only `bootstrap --check` works without.
 
 Edit the model and describe every expected lemma in `suite.json`:
 
@@ -98,16 +103,27 @@ targets and inconclusive searches all fail the selected policy gate.
   proof report (`report.json`) or a mutation audit receipt (`assurance.json` /
   `audit.json`), mapping failed contracts, timeouts, incomplete analyses,
   warnings, and non-detected mutants to source `.spthy` files and line numbers
-  for GitHub Code Scanning.
+  for GitHub Code Scanning. Line numbers refer to the preprocessor branch that was
+  proved.
+- Both exporters write the file and then exit 1 if the report records a failure, and
+  exit 2 if they could not read it. In CI, accept exit code 1 so that a failed proof
+  does not stop the remaining exports.
 - `tamarium verify-evidence REPORT` checks retained evidence offline for
   **either** a proof report or a mutation audit receipt:
   - Proof reports: verifies source/metadata/artifact SHA-256 hashes, case
     declarations, prover summary replay, and required execution/counterexample
     traces.
-  - Mutation audit receipts: verifies top-level and per-case metadata hashes,
-    baseline evidence, transformation before/after hashes (`baseline-reset.spthy`
-    and `input.spthy`), mutated execution logs and traces, recomputed mutation
-    classifications, and expected mutation kill outcomes (`detected`).
+  - Mutation audit receipts: verifies top-level and per-case metadata hashes and
+    baseline evidence; that the policy in the receipt is the saved
+    `inputs/assurance.json`; that every policy model has a result or is listed in
+    `unselected_models` (an audit run with `--model`), which the output repeats; that
+    `baseline-reset.spthy` follows from the baseline proof, and each `input.spthy`
+    from it by removing exactly the action the policy selects; mutated execution logs
+    and traces; and recomputed mutation outcomes, which must all be `detected`.
+
+It exits 1 for inconsistent evidence, and for a run that is incomplete or did not
+pass. The HTML pages, `mutation.diff` and SVG files are for reading only and are not
+checked.
 
 Receipts are unsigned. Keep an independently trusted copy or hash if you need
 to detect deliberate rewriting of both artifacts and receipts.

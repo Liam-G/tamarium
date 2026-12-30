@@ -9,6 +9,7 @@ from assurance import (
     remove_action,
     reset_proofs,
 )
+from tamarin_text import active_code
 
 THEORY = """theory Test begin
 builtins: signing
@@ -24,6 +25,21 @@ end
 
 
 class AssuranceTests(unittest.TestCase):
+    def test_active_code_keeps_only_the_selected_branches(self):
+        source = (
+            "#define ON\n"
+            "#ifdef ON\na1 // note\n#ifdef OFF\nb1\n#else\nb2\n#endif\n#else\na2\n#endif\n"
+            "#ifdef OFF\nc1\n#endif\n"
+            "#ifdef ON & OFF\nd1\n#else\nd2\n#endif\n"
+            "/*\n#ifdef OFF\n*/\ntail\n"
+        )
+        code = active_code(source, [])
+        self.assertEqual(code.count("\n"), source.count("\n"))
+        # A condition that is not a plain name is not evaluated: both branches stay.
+        self.assertEqual(code.split(), ["a1", "b2", "d1", "d2", "tail"])
+        self.assertIn("b1", active_code(source, ["OFF"]).split())
+        self.assertNotIn("b2", active_code(source, ["OFF"]).split())
+
     def test_removal_changes_only_selected_guard(self):
         changed, metadata = remove_action(
             THEORY, {"rule": "Accept", "predicate": "Eq", "contains_function": "verify"}

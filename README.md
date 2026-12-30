@@ -19,11 +19,18 @@ justify your model's assumptions and its relationship to the real system.
 
 Requires Python 3.10 or later with **zero mandatory runtime dependencies**.
 
+The package is not on PyPI. Install the wheel from the
+[GitHub Release](https://github.com/Liam-G/tamarium/releases), or build it from the tag:
+
 ```sh
-pip install tamarium
+pip install https://github.com/Liam-G/tamarium/releases/download/v0.2.1/tamarium-0.2.1-py3-none-any.whl
+# or
+pip install git+https://github.com/Liam-G/tamarium.git@v0.2.1
 ```
 
-Or from a local checkout (editable install with dev tools):
+Each release lists the SHA-256 sums of its files in `SHA256SUMS`.
+
+Or work from a local checkout (editable install with dev tools):
 
 ```sh
 git clone https://github.com/Liam-G/tamarium.git
@@ -39,10 +46,16 @@ checkout script `python3 proofctl.py ...`.
 ### Linux x86_64 (checksum-pinned bootstrap)
 
 ```sh
-python3 tools/bootstrap.py          # or: tamarium bootstrap
+tamarium init my-models --example pkce
+cd my-models
+tamarium bootstrap                  # installs the proof tools into my-models/.tools
 tamarium prove --output results/baseline
 tamarium audit --output results/audit
 ```
+
+Commands use the project in the current directory, or the one given with
+`--project DIRECTORY`. In a checkout of this repository they fall back to its
+bundled models, and `python3 tools/bootstrap.py` works without installing.
 
 Open `results/baseline/index.html` for the proof report and causal trace links,
 and `results/audit/index.html` for the mutation sensitivity report.
@@ -59,7 +72,8 @@ brew install tamarin-prover/tap/tamarin-prover maude graphviz
 ```
 
 For bit-for-bit reproducible runs using the SHA-256-pinned Linux x86_64
-Tamarin 1.12.0 + Maude 3.5.1 toolchain on **macOS, Windows (WSL2), or ARM64**:
+Tamarin 1.12.0 + Maude 3.5.1 toolchain on **macOS, Windows (WSL2), or ARM64**,
+from a checkout of this repository:
 
 ```sh
 ./scripts/run-in-docker.sh doctor
@@ -78,7 +92,7 @@ with expected counterexamples, and an independent mutation audit policy:
 | `message` | `protocols/synthetic/message.spthy` | Message authentication via digital signature verification |
 | `replay` | `protocols/synthetic/replay.spthy` | Fresh challenge-nonce binding and cross-challenge replay resistance |
 | `secrecy` | `protocols/synthetic/secrecy.spthy` | Recipient public-key binding and message confidentiality |
-| `pkce` | `protocols/examples/pkce_oauth.spthy` | OAuth 2.0 Authorization Code + PKCE (RFC 7636) code-interception and token secrecy |
+| `pkce` | `protocols/examples/pkce_oauth.spthy` | OAuth 2.0 Authorization Code + PKCE (RFC 7636) code interception and token secrecy, [excluding challenge substitution](docs/examples.md#what-the-pkce-lemmas-do-not-cover) |
 
 ## Use Tamarium with your own project
 
@@ -123,11 +137,16 @@ tamarium verify-evidence results/audit/assurance.json
   source files and lemma/rule line numbers.
 - **JUnit XML** treats an expected counterexample as success; failed contracts
   and unfinished cases become failing tests.
-- **`verify-evidence`** checks stored source, configuration, transformation,
-  and proof/trace artifact hashes, replays prover summary checks and required
-  execution/counterexample traces, and verifies mutation kill outcomes for
-  audit receipts. Hashes establish consistency with the receipt; they do not
-  authenticate its author.
+- **Exit codes:** `junit` and `sarif` exit 1 when the report records a failure, after
+  writing the file. A CI step that runs both must continue after exit code 1, or a
+  failed proof stops the export that should show it:
+  `tamarium junit REPORT --output FILE || [ $? -eq 1 ]`.
+- **`verify-evidence`** checks stored source, configuration and proof/trace
+  artifact hashes, and replays prover summary checks and required
+  execution/counterexample traces. For audit receipts it also derives every mutant
+  again from the saved policy and baseline proof, and recomputes the outcomes. It
+  exits 1 for inconsistent evidence and for runs that did not pass. Hashes establish
+  consistency with the receipt; they do not authenticate its author.
 
 | Result | Interpretation |
 |---|---|

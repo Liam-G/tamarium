@@ -13,6 +13,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+# A malformed receipt can hold any JSON type where another one is expected.
+EVIDENCE_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
 COMMANDS: set[str] = {"init", "compare", "junit", "sarif", "verify-evidence"}
 
 EXAMPLES: dict[str, str] = {
@@ -301,6 +303,8 @@ def _verify_case_evidence(
     source_bytes = (folder / "source.spthy").read_bytes()
     if hashlib.sha256(source_bytes).hexdigest() != case["source_sha256"]:
         raise ValueError("SHA-256 mismatch: source.spthy")
+    if case["source_sha256"] not in case["source_inputs"].values():
+        raise ValueError("source.spthy is not among the recorded prover inputs")
     if (
         "lemma_sha256" in case
         and proofctl.lemma_fingerprints(source_bytes.decode()) != case["lemma_sha256"]
@@ -350,22 +354,84 @@ def _verify_case_evidence(
             raise ValueError(f"Missing execution/counterexample trace: {lemma}")
 
 
+def _verify_mutation(
+    report_dir: Path,
+    model_entry: dict[str, Any],
+    experiment: dict[str, Any],
+    spec: dict[str, Any],
+    witnesses: list[str],
+    canonical: str | None,
+) -> None:
+    """Derive the mutant from the policy again and compare it with the retained one."""
+    from tamarium.assurance import auxiliary_lemmas, classify, derive_mutant
+
+    if canonical is None:
+        raise ValueError("Not checked: its baseline evidence is not valid")
+    observed = experiment["observed"]
+    folder = contained(report_dir, observed["artifacts"])
+    original = contained(report_dir, f"{model_entry['model']}/reference/source.spthy")
+    _, mutated, transformation = derive_mutant(spec, canonical, original.read_bytes().decode())
+    if experiment.get("transformation") != transformation:
+        raise ValueError("Recorded transformation is not the one the policy describes")
+    if json.loads((folder / "transformation.json").read_text()) != transformation:
+        raise ValueError("Saved transformation.json differs from audit receipt")
+    if (folder / "input.spthy").read_bytes() != mutated.encode():
+        raise ValueError("input.spthy is not the baseline with only the selected action removed")
+    if observed.get("source_sha256") != transformation["after_sha256"]:
+        raise ValueError("SHA-256 mismatch: the proved theory is not the mutant")
+    _verify_case_evidence(report_dir, observed, observation=True)
+    recomputed = classify(
+        model_entry["baseline"],
+        observed,
+        experiment["targets"],
+        witnesses,
+        auxiliary_lemmas(canonical),
+    )
+    if recomputed != experiment["outcome"]:
+        raise ValueError(
+            f"Recorded outcome '{experiment['outcome']}' contradicts "
+            f"recomputed outcome '{recomputed}'"
+        )
+    if recomputed != "detected":
+        raise ValueError(f"Mutation not killed (outcome={recomputed})")
+
+
+def _verify_audit_scope(report_dir: Path, report: dict[str, Any]) -> list[str]:
+    """Check the policy in the receipt, and that every policy model is accounted for."""
+    errors: list[str] = []
+    metadata_inputs = report.get("metadata_inputs")
+    if not isinstance(metadata_inputs, dict) or "assurance.json" not in metadata_inputs:
+        errors.append("The policy the audit ran with (inputs/assurance.json) is not recorded")
+    else:
+        try:
+            _verify_hash_map(report_dir, "inputs", metadata_inputs)
+            if json.loads((report_dir / "inputs/assurance.json").read_text()) != report["policy"]:
+                errors.append("Embedded policy differs from the saved inputs/assurance.json")
+        except EVIDENCE_ERRORS as error:
+            errors.append(f"metadata_inputs: {error}")
+    unselected = report.get("unselected_models", [])
+    if not isinstance(unselected, list):
+        return [*errors, "unselected_models must be a list"]
+    without_result = set(report["policy"]["models"]) - {row["model"] for row in report["results"]}
+    for model_id in sorted(without_result - set(unselected)):
+        errors.append(f"{model_id}: policy model has no result and is not listed as unselected")
+    for model_id in sorted(set(unselected) - without_result):
+        errors.append(f"{model_id}: listed as unselected but has a result or no policy")
+    for model_id in sorted(set(unselected) & without_result):
+        if (report_dir / model_id).exists():
+            errors.append(f"{model_id}: listed as unselected but its evidence is present")
+    return errors
+
+
 def verify_audit_evidence(report_path: Path, report: dict[str, Any]) -> list[str]:
-    """Validate hash consistency and mutation kill outcomes for a mutation audit receipt."""
-    from tamarium.assurance import classify
+    """Validate hashes, derivation of every mutant and mutation kill outcomes for a receipt."""
+    from tamarium.assurance import auxiliary_lemmas, reset_proofs
 
     report_dir = report_path.resolve().parent
     errors: list[str] = []
     if not report["complete"]:
         errors.append("Audit run is incomplete")
-    metadata_inputs = report.get("metadata_inputs")
-    if not isinstance(metadata_inputs, dict) or not metadata_inputs:
-        errors.append("Missing top-level audit metadata_inputs")
-    else:
-        try:
-            _verify_hash_map(report_dir, "inputs", metadata_inputs)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            errors.append(f"metadata_inputs: {error}")
+    errors.extend(_verify_audit_scope(report_dir, report))
 
     policy_models: dict[str, Any] = report["policy"]["models"]
     for model_entry in report["results"]:
@@ -375,17 +441,31 @@ def verify_audit_evidence(report_path: Path, report: dict[str, Any]) -> list[str
             errors.append(f"{model_id}: missing embedded assurance policy")
             continue
         baseline = model_entry["baseline"]
+        canonical: str | None = None
         if not baseline.get("passed"):
             errors.append(f"{model_id}/reference: baseline did not pass")
         else:
             try:
+                if (baseline["model"], baseline["variant"], baseline["artifacts"]) != (
+                    model_id,
+                    "reference",
+                    f"{model_id}/reference",
+                ):
+                    raise ValueError("Baseline record belongs to another model or case")
                 _verify_case_evidence(report_dir, baseline, observation=False)
-            except (OSError, ValueError, KeyError, TypeError) as error:
+                proof = contained(report_dir, f"{model_id}/reference/proof.spthy")
+                reset = reset_proofs(proof.read_bytes().decode())
+                saved = contained(report_dir, f"{model_id}/baseline-reset.spthy")
+                if saved.read_bytes() != reset.encode():
+                    raise ValueError("baseline-reset.spthy does not follow from proof.spthy")
+                if model_entry.get("auxiliary_lemmas") != auxiliary_lemmas(reset):
+                    raise ValueError("Recorded auxiliary lemmas differ from the baseline theory")
+                canonical = reset
+            except EVIDENCE_ERRORS as error:
                 errors.append(f"{model_id}/reference: {error}")
 
         policy_experiments = {exp["id"]: exp for exp in model_policy.get("experiments", [])}
         witnesses: list[str] = list(model_policy.get("witnesses", []))
-        auxiliary: list[str] = list(model_entry.get("auxiliary_lemmas", []))
         seen_exps: set[str] = set()
 
         for experiment in model_entry["experiments"]:
@@ -404,51 +484,9 @@ def verify_audit_evidence(report_path: Path, report: dict[str, Any]) -> list[str
                     f"(outcome={experiment.get('outcome')})"
                 )
                 continue
-            observed = experiment["observed"]
             try:
-                exp_folder = contained(report_dir, observed["artifacts"])
-                transformation = experiment.get("transformation")
-                if not isinstance(transformation, dict):
-                    raise ValueError("Missing transformation record")
-                saved_transformation = json.loads((exp_folder / "transformation.json").read_text())
-                if saved_transformation != transformation:
-                    raise ValueError("Saved transformation.json differs from audit receipt")
-                before_sha = transformation.get("before_sha256")
-                after_sha = transformation.get("after_sha256")
-                if not (
-                    isinstance(before_sha, str)
-                    and re.fullmatch(r"[0-9a-f]{64}", before_sha)
-                    and isinstance(after_sha, str)
-                    and re.fullmatch(r"[0-9a-f]{64}", after_sha)
-                ):
-                    raise ValueError("Invalid transformation SHA-256 hashes")
-                if before_sha == after_sha:
-                    raise ValueError("Mutation transformation hashes are identical")
-                source_form = transformation.get("source_form", "closed")
-                if source_form == "closed":
-                    before_file = contained(report_dir, f"{model_id}/baseline-reset.spthy")
-                elif source_form == "original-unconditional":
-                    before_file = contained(report_dir, f"{model_id}/reference/source.spthy")
-                else:
-                    raise ValueError(f"Unsupported transformation source_form: {source_form}")
-                if hashlib.sha256(before_file.read_bytes()).hexdigest() != before_sha:
-                    raise ValueError("SHA-256 mismatch: mutation before_sha256")
-                input_file = exp_folder / "input.spthy"
-                input_digest = hashlib.sha256(input_file.read_bytes()).hexdigest()
-                if input_digest != after_sha or input_digest != observed.get("source_sha256"):
-                    raise ValueError("SHA-256 mismatch: mutated input.spthy")
-                _verify_case_evidence(report_dir, observed, observation=True)
-                recomputed = classify(
-                    baseline, observed, experiment["targets"], witnesses, auxiliary
-                )
-                if recomputed != experiment["outcome"]:
-                    raise ValueError(
-                        f"Recorded outcome '{experiment['outcome']}' contradicts "
-                        f"recomputed outcome '{recomputed}'"
-                    )
-                if recomputed != "detected":
-                    raise ValueError(f"Mutation not killed (outcome={recomputed})")
-            except (OSError, ValueError, KeyError, TypeError) as error:
+                _verify_mutation(report_dir, model_entry, experiment, spec, witnesses, canonical)
+            except EVIDENCE_ERRORS as error:
                 errors.append(f"{label}: {error}")
 
         missing_exps = sorted(set(policy_experiments) - seen_exps)
@@ -464,7 +502,8 @@ def verify_evidence(report_path: Path, report: dict[str, Any]) -> list[str]:
     Supports both proof reports (`report.json`) and mutation audit receipts
     (`assurance.json` / `audit.json`). A checksum verifies consistency with
     this receipt, not authenticity: this function cannot detect someone
-    deliberately rewriting both files and hashes.
+    deliberately rewriting both files and hashes. A run whose contract failed is
+    reported as an error, whether or not its evidence is consistent.
     """
     if "results" in report and "policy" in report:
         return verify_audit_evidence(report_path, report)
@@ -476,8 +515,10 @@ def verify_evidence(report_path: Path, report: dict[str, Any]) -> list[str]:
         label = f"{case['model']}/{case['variant']}"
         try:
             _verify_case_evidence(report_dir, case, observation=False)
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except EVIDENCE_ERRORS as error:
             errors.append(f"{label}: {error}")
+        if not case["passed"]:
+            errors.append(f"{label}: proof contract did not pass")
     return errors
 
 
@@ -540,13 +581,15 @@ def main(argv: list[str] | None = None) -> int:
             model_count = len(report["results"])
             exp_count = sum(len(entry["experiments"]) for entry in report["results"])
             status = "PASS" if not errors else "FAIL"
+            unselected = ", ".join(map(str, report.get("unselected_models") or []))
             print(
-                f"{status} audit evidence integrity ({model_count} models, {exp_count} experiments)"
+                f"{status} audit evidence integrity ({model_count} models, {exp_count} experiments"
+                + (f"; not selected: {unselected})" if unselected else ")")
             )
         else:
             status = "PASS" if not errors else "FAIL"
             print(f"{status} evidence integrity ({len(report['cases'])} cases)")
         return 1 if errors else 0
-    except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+    except (*EVIDENCE_ERRORS, StopIteration) as error:
         print(f"tamarium: {error}", file=sys.stderr)
         return 2

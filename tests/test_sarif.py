@@ -210,6 +210,30 @@ class SarifTests(unittest.TestCase):
             )
             self.assertEqual(survived_loc["region"]["startLine"], 3)
 
+    def test_lines_point_into_the_branch_that_was_proved(self) -> None:
+        model = "protocols/examples/pkce_oauth.spthy"
+        source = (proofctl.CODE_ROOT / model).read_text()
+        weakened, checked = (
+            source[:position].count("\n") + 1
+            for position in (
+                source.index("rule AS_Redeem_Token:"),
+                source.rindex("rule AS_Redeem_Token:"),
+            )
+        )
+        self.assertLess(weakened, checked)
+        audit = audit_receipt_fixture()
+        audit["passed"] = False
+        audit["results"][0]["experiments"][0]["outcome"] = "survived"
+        for defines, expected in (([], checked), (["OMIT_PKCE_CHECK"], weakened)):
+            with self.subTest(defines=defines), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp) / "oauth-pkce/reference"
+                folder.mkdir(parents=True)
+                (folder / "source.spthy").write_text(source)
+                audit["results"][0]["baseline"]["defines"] = defines
+                result = to_sarif(audit, Path(tmp) / "assurance.json")["runs"][0]["results"][0]
+                region = result["locations"][0]["physicalLocation"]["region"]
+                self.assertEqual(region["startLine"], expected)
+
     def test_sarif_cli_works_for_both_proof_and_audit_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -26,18 +27,6 @@ from typing import Any
 
 from tamarium import proofctl
 
-HOMEBREW_PATHS: tuple[str, ...] = ("/opt/homebrew/bin", "/usr/local/bin")
-
-
-def _search_path(include_homebrew: bool = False) -> str:
-    entries: list[str] = []
-    if include_homebrew:
-        entries.extend(HOMEBREW_PATHS)
-    current = os.environ.get("PATH", "")
-    if current:
-        entries.append(current)
-    return os.pathsep.join(entries)
-
 
 def _version_matches(expected: str, output: str) -> bool:
     return re.search(r"(?<![\d.])" + re.escape(expected) + r"(?![\d.])", output) is not None
@@ -45,17 +34,16 @@ def _version_matches(expected: str, output: str) -> bool:
 
 def _check_system_tools(
     pins: dict[str, Any],
+    env: dict[str, str],
     *,
-    include_homebrew: bool = False,
     which_fn: Callable[..., str | None] = shutil.which,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[bool, list[str]]:
-    search_path = _search_path(include_homebrew=include_homebrew)
     messages: list[str] = []
     all_ready = True
     for name, executable in (("tamarin", "tamarin-prover"), ("maude", "maude")):
         expected_version = str(pins[name]["version"])
-        binary = which_fn(executable, path=search_path)
+        binary = which_fn(executable, path=env["PATH"])
         if not binary:
             all_ready = False
             messages.append(f"Missing: {executable} (expected {expected_version})")
@@ -63,6 +51,7 @@ def _check_system_tools(
         try:
             proc = run_fn(
                 [binary, "--version"],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -141,36 +130,42 @@ def install(
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
     """Install pinned proof tools on Linux x86_64 or diagnose local tools on macOS/other OS."""
-    target_root = (root or proofctl.default_project_root()).resolve()
+    os_name = system or platform.system()
+    arch = machine or platform.machine()
+    installs = os_name == "Linux" and arch in ("x86_64", "AMD64") and not check_only
+    if root is None:
+        try:
+            root = proofctl.default_project_root()
+        except ValueError:
+            if installs:
+                raise
+            root = Path.cwd()  # A check outside a project uses the bundled versions.
+    if not root.is_dir():
+        raise ValueError(f"Project directory does not exist: {root}")
+    target_root = root.resolve()
     toolchain_path = target_root / "toolchain.json"
     if not toolchain_path.is_file():
         toolchain_path = proofctl.template_root() / "toolchain.json"
     pins: dict[str, Any] = json.loads(toolchain_path.read_text())
 
-    os_name = system or platform.system()
-    arch = machine or platform.machine()
-
-    if os_name == "Linux" and arch in ("x86_64", "AMD64"):
-        if check_only:
-            ready, messages = _check_system_tools(
-                pins, include_homebrew=False, which_fn=which_fn, run_fn=run_fn
-            )
-            for msg in messages:
-                print(msg)
-            return 0 if ready else 1
+    if installs:
         _install_linux_x86_64(target_root, pins)
         return 0
 
+    env = proofctl.tool_env(target_root, os_name)
+    ready, messages = _check_system_tools(pins, env, which_fn=which_fn, run_fn=run_fn)
+    if os_name == "Linux" and arch in ("x86_64", "AMD64"):
+        for msg in messages:
+            print(msg)
+        return 0 if ready else 1
+
     if os_name == "Darwin":
-        ready, messages = _check_system_tools(
-            pins, include_homebrew=True, which_fn=which_fn, run_fn=run_fn
-        )
         print(f"Detected macOS ({arch}). Checking Homebrew and PATH for proof tools:")
         for msg in messages:
             print(f"  {msg}")
         if ready:
             return 0
-        has_brew = which_fn("brew", path=_search_path(include_homebrew=True)) is not None
+        has_brew = which_fn("brew", path=env["PATH"]) is not None
         print("\nNext steps for macOS:", file=sys.stderr)
         if has_brew:
             print(
@@ -192,9 +187,6 @@ def install(
         )
         return 1
 
-    ready, messages = _check_system_tools(
-        pins, include_homebrew=False, which_fn=which_fn, run_fn=run_fn
-    )
     if ready:
         for msg in messages:
             print(msg)
@@ -220,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         "--project",
         type=Path,
         default=None,
-        help="Project directory containing toolchain.json (default: cwd or package root)",
+        help="Project directory that receives .tools/ (default: cwd or source checkout)",
     )
     parser.add_argument(
         "--check",
@@ -228,4 +220,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Only check installed tools without downloading binaries",
     )
     args = parser.parse_args(argv)
-    return install(root=args.project, check_only=args.check)
+    try:
+        return install(root=args.project, check_only=args.check)
+    except (http.client.HTTPException, OSError, ValueError, KeyError) as error:
+        print(f"tamarium: {error}", file=sys.stderr)
+        return 2

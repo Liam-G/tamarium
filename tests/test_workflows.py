@@ -1,21 +1,26 @@
 """Regression consumers must preserve failed, missing, and changed obligations."""
 
 import hashlib
+import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 
 import proofctl
+from assurance import remove_action, reset_proofs
 from workflows import (
     compare_reports,
     contained,
     initialize,
     junit_xml,
+    main,
     read_audit_report,
     read_report,
     verify_evidence,
@@ -289,6 +294,23 @@ class EvidenceTests(unittest.TestCase):
                 verify_evidence(root / "report.json", data)[0],
             )
 
+    def test_verify_evidence_fails_for_a_run_whose_contract_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data, folder = self.evidence(root)
+            case = data["cases"][0]
+            case["expected"] = {**case["expected"], "auth": "falsified"}
+            case["passed"] = data["passed"] = False
+            declaration = json.loads((folder / "inputs/case.json").read_text())
+            declaration["case"]["expect"] = case["expected"]
+            (folder / "inputs/case.json").write_text(json.dumps(declaration))
+            (root / "report.json").write_text(json.dumps(data))
+            errors = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                code = main(["verify-evidence", str(root / "report.json")])
+            self.assertEqual(code, 1)
+            self.assertIn("example/reference: proof contract did not pass", errors.getvalue())
+
     def test_evidence_path_rejects_absolute_parent_and_symlink_escape(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "evidence"
@@ -308,6 +330,41 @@ class EvidenceTests(unittest.TestCase):
             )
 
 
+AUDITED_SOURCE = """theory Example begin
+rule Receive:
+  [ In(<x, y>) ] --[ Eq(x, y), Accepted(x) ]-> []
+rule Unrelated:
+  [ In(z) ] --[ Eq(z, z), Seen(z) ]-> []
+lemma executable: exists-trace
+  "Ex x #i. Accepted(x)@i"
+lemma origin [reuse]:
+  "All x #i. Accepted(x)@i ==> Ex #j. K(x)@j"
+lemma auth:
+  "All x #i. Accepted(x)@i ==> x = 'a'"
+end
+"""
+
+
+STUB_PROVER = """
+import json, pathlib, sys
+if "--version" in sys.argv:
+    raise SystemExit(print("tamarin-prover 1.12.0"))
+theory = pathlib.Path(sys.argv[1]).read_text()
+output = dict(item.split("=", 1) for item in sys.argv if item.startswith("--output"))
+intact = "Eq(x, y)" in theory
+labels = ["trace_executable-Send"] + ([] if intact else ["trace_auth-Send"])
+pathlib.Path(output["--output"]).write_text(theory)
+pathlib.Path(output["--output-dot"]).write_text("digraph {}")
+pathlib.Path(output["--output-json"]).write_text(
+    json.dumps({"graphs": [{"jgLabel": label} for label in labels]})
+)
+print("summary of summaries:")
+print("  executable (exists-trace): verified (1 steps)")
+print("  origin (all-traces): verified (1 steps)")
+print(f"  auth (all-traces): {'verified' if intact else 'falsified'} (1 steps)")
+"""
+
+
 class AuditEvidenceTests(unittest.TestCase):
     def audit_evidence(
         self, root: Path, *, auth_after: str = "falsified", outcome: str = "detected"
@@ -321,11 +378,11 @@ class AuditEvidenceTests(unittest.TestCase):
         # Baseline evidence
         ref_dir = root / "example/reference"
         (ref_dir / "inputs/project/protocols").mkdir(parents=True)
-        ref_source = b'lemma executable: exists-trace "T"\nlemma auth: "T"\n'
+        ref_source = AUDITED_SOURCE.encode()
         (ref_dir / "source.spthy").write_bytes(ref_source)
         (ref_dir / "inputs/project/protocols/example.spthy").write_bytes(ref_source)
         (ref_dir / "inputs/suite.json").write_text("{}")
-        expected_map = {"executable": "verified", "auth": "verified"}
+        expected_map = {"executable": "verified", "origin": "verified", "auth": "verified"}
         (ref_dir / "inputs/case.json").write_text(
             json.dumps(
                 {
@@ -334,7 +391,8 @@ class AuditEvidenceTests(unittest.TestCase):
                 }
             )
         )
-        (ref_dir / "proof.spthy").write_text("baseline proof")
+        proved = AUDITED_SOURCE.replace("lemma auth", "by simplify\nlemma auth")
+        (ref_dir / "proof.spthy").write_text(proved)
         (ref_dir / "traces.dot").write_text("digraph {}")
         (ref_dir / "traces.json").write_text(
             json.dumps({"graphs": [{"jgLabel": "trace_example_executable-Send"}]})
@@ -342,15 +400,21 @@ class AuditEvidenceTests(unittest.TestCase):
         (ref_dir / "run.log").write_text(
             "summary of summaries:\n"
             "  executable (exists-trace): verified (1 steps)\n"
+            "  origin (all-traces): verified (1 steps)\n"
             "  auth (all-traces): verified (1 steps)\n"
         )
+        quantifiers = {
+            "executable": "exists-trace",
+            "origin": "all-traces",
+            "auth": "all-traces",
+        }
         baseline = {
             "model": "example",
             "variant": "reference",
             "passed": True,
             "expected": expected_map,
-            "actual": {"executable": "verified", "auth": "verified"},
-            "quantifiers": {"executable": "exists-trace", "auth": "all-traces"},
+            "actual": expected_map,
+            "quantifiers": quantifiers,
             "returncode": 0,
             "errors": [],
             "defines": [],
@@ -367,15 +431,31 @@ class AuditEvidenceTests(unittest.TestCase):
 
         # Baseline reset & mutated experiment evidence
         reset_path = root / "example/baseline-reset.spthy"
-        reset_bytes = b'lemma executable: exists-trace "T"\nby sorry\nlemma auth: "T"\nby sorry\n'
-        reset_path.write_bytes(reset_bytes)
+        reset_path.write_text(reset_proofs(proved))
 
         exp_dir = root / "example/remove-check"
         (exp_dir / "inputs/project").mkdir(parents=True)
-        mutated_bytes = (
-            b'/* mutated */\nlemma executable: exists-trace "T"\nby sorry\n'
-            b'lemma auth: "T"\nby sorry\n'
+        policy = {
+            "schema": 1,
+            "models": {
+                "example": {
+                    "witnesses": ["executable"],
+                    "experiments": [
+                        {
+                            "id": "remove-check",
+                            "remove_action": {"rule": "Receive", "predicate": "Eq"},
+                            "must_break": ["auth"],
+                        }
+                    ],
+                }
+            },
+        }
+        (root / "inputs/assurance.json").write_text(json.dumps(policy))
+        mutated, transformation = remove_action(
+            reset_path.read_text(), {"rule": "Receive", "predicate": "Eq"}
         )
+        transformation["source_form"] = "closed"
+        mutated_bytes = mutated.encode()
         (exp_dir / "input.spthy").write_bytes(mutated_bytes)
         (exp_dir / "source.spthy").write_bytes(mutated_bytes)
         (exp_dir / "inputs/project/input.spthy").write_bytes(mutated_bytes)
@@ -397,16 +477,9 @@ class AuditEvidenceTests(unittest.TestCase):
         (exp_dir / "run.log").write_text(
             "summary of summaries:\n"
             "  executable (exists-trace): verified (1 steps)\n"
+            "  origin (all-traces): verified (1 steps)\n"
             f"  auth (all-traces): {auth_after} (1 steps)\n"
         )
-        transformation = {
-            "operator": "remove_action",
-            "rule": "Receive",
-            "removed": "Eq(x,y)",
-            "before_sha256": digest(reset_path),
-            "after_sha256": digest(exp_dir / "input.spthy"),
-            "source_form": "closed",
-        }
         (exp_dir / "transformation.json").write_text(json.dumps(transformation, indent=2) + "\n")
         observed = {
             "model": "example",
@@ -414,8 +487,8 @@ class AuditEvidenceTests(unittest.TestCase):
             "passed": True,
             "expected": None,
             "comparison": "observation",
-            "actual": {"executable": "verified", "auth": auth_after},
-            "quantifiers": {"executable": "exists-trace", "auth": "all-traces"},
+            "actual": {**expected_map, "auth": auth_after},
+            "quantifiers": quantifiers,
             "returncode": 0,
             "errors": [],
             "defines": [],
@@ -434,28 +507,16 @@ class AuditEvidenceTests(unittest.TestCase):
             "complete": True,
             "passed": outcome == "detected",
             "tools": {"tamarin": "1.12.0"},
-            "metadata_inputs": {"suite.json": digest(root / "inputs/suite.json")},
-            "policy": {
-                "schema": 1,
-                "models": {
-                    "example": {
-                        "witnesses": ["executable"],
-                        "experiments": [
-                            {
-                                "id": "remove-check",
-                                "remove_action": {"rule": "Receive", "predicate": "Eq"},
-                                "must_break": ["auth"],
-                            }
-                        ],
-                    }
-                },
+            "metadata_inputs": {
+                name: digest(root / "inputs" / name) for name in ("suite.json", "assurance.json")
             },
+            "policy": policy,
             "results": [
                 {
                     "model": "example",
                     "complete": True,
                     "baseline": baseline,
-                    "auxiliary_lemmas": [],
+                    "auxiliary_lemmas": ["origin"],
                     "experiments": [
                         {
                             "id": "remove-check",
@@ -503,6 +564,183 @@ class AuditEvidenceTests(unittest.TestCase):
             receipt = self.audit_evidence(root, auth_after="verified", outcome="survived")
             errors = verify_evidence(root / "assurance.json", receipt)
             self.assertTrue(any("Mutation not killed" in err for err in errors), errors)
+
+    def rewrite(self, root: Path, name: str, content: str) -> str:
+        (root / name).write_text(content)
+        return hashlib.sha256(content.encode()).hexdigest()
+
+    def test_verify_evidence_catches_contradictions_with_consistent_hashes(self):
+        """Every change keeps the hashes in the receipt correct."""
+        mutant = "example/remove-check"
+
+        def policy_in_receipt_only(root, receipt):
+            receipt["policy"]["models"]["example"]["witnesses"] = ["executable", "origin"]
+
+        def policy_model_without_result(root, receipt):
+            receipt["policy"]["models"]["other"] = receipt["policy"]["models"]["example"]
+            digest = self.rewrite(root, "inputs/assurance.json", json.dumps(receipt["policy"]))
+            receipt["metadata_inputs"]["assurance.json"] = digest
+
+        def unselected_model_with_evidence(root, receipt):
+            policy_model_without_result(root, receipt)
+            receipt["unselected_models"] = ["other"]
+            (root / "other").mkdir()
+
+        def policy_not_retained(root, receipt):
+            del receipt["metadata_inputs"]["assurance.json"]
+            (root / "inputs/assurance.json").unlink()
+
+        def another_rule_in_the_record(root, receipt):
+            record = receipt["results"][0]["experiments"][0]["transformation"]
+            record.update(rule="Unrelated", removed="Eq(z, z)")
+            self.rewrite(root, f"{mutant}/transformation.json", json.dumps(record))
+
+        def another_source_form(root, receipt):
+            record = receipt["results"][0]["experiments"][0]["transformation"]
+            record["source_form"] = "original-unconditional"
+            digest = hashlib.sha256((root / "example/reference/source.spthy").read_bytes())
+            record["before_sha256"] = digest.hexdigest()
+            self.rewrite(root, f"{mutant}/transformation.json", json.dumps(record))
+
+        def mutant_with_a_second_change(root, receipt):
+            experiment = receipt["results"][0]["experiments"][0]
+            text = (root / mutant / "input.spthy").read_text()
+            text = text.replace("In( <x, y> )", "In( x ), In( y )").replace("<x, y>", "<y, x>")
+            for name in ("input.spthy", "source.spthy", "inputs/project/input.spthy"):
+                digest = self.rewrite(root, f"{mutant}/{name}", text)
+            experiment["observed"]["source_sha256"] = digest
+            experiment["observed"]["source_inputs"] = {"input.spthy": digest}
+            experiment["transformation"]["after_sha256"] = digest
+            self.rewrite(
+                root,
+                f"{mutant}/transformation.json",
+                json.dumps(experiment["transformation"]),
+            )
+
+        def baseline_reset_from_another_theory(root, receipt):
+            text = (root / "example/baseline-reset.spthy").read_text() + "\n// other\n"
+            record = receipt["results"][0]["experiments"][0]["transformation"]
+            record["before_sha256"] = self.rewrite(root, "example/baseline-reset.spthy", text)
+            self.rewrite(root, f"{mutant}/transformation.json", json.dumps(record))
+
+        def auxiliary_lemma_left_out(root, receipt):
+            receipt["results"][0]["auxiliary_lemmas"] = []
+
+        def proved_source_is_not_the_reported_one(root, receipt):
+            baseline = receipt["results"][0]["baseline"]
+            text = (root / "example/reference/source.spthy").read_text() + "\n// other\n"
+            digest = self.rewrite(root, "example/reference/source.spthy", text)
+            baseline["source_sha256"] = digest
+
+        def baseline_of_another_model(root, receipt):
+            baseline = receipt["results"][0]["baseline"]
+            declaration = root / "example/reference/inputs/case.json"
+            data = json.loads(declaration.read_text())
+            baseline["model"] = data["model"]["id"] = "other"
+            declaration.write_text(json.dumps(data))
+
+        def verified_baseline_is_elsewhere(root, receipt):
+            shutil.copytree(root / "example/reference", root / "example/copy")
+            receipt["results"][0]["baseline"]["artifacts"] = "example/copy"
+
+        def malformed_record(root, receipt):
+            receipt["results"][0]["baseline"]["artifact_sha256"] = []
+
+        for change in (
+            policy_in_receipt_only,
+            policy_model_without_result,
+            unselected_model_with_evidence,
+            policy_not_retained,
+            another_rule_in_the_record,
+            another_source_form,
+            mutant_with_a_second_change,
+            baseline_reset_from_another_theory,
+            auxiliary_lemma_left_out,
+            proved_source_is_not_the_reported_one,
+            baseline_of_another_model,
+            verified_baseline_is_elsewhere,
+            malformed_record,
+        ):
+            with self.subTest(change=change.__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                receipt = self.audit_evidence(root)
+                report = root / "assurance.json"
+                self.assertEqual(verify_evidence(report, receipt), [])
+                change(root, receipt)
+                report.write_text(json.dumps(receipt))
+                self.assertTrue(verify_evidence(report, read_audit_report(report)))
+
+    def test_verify_evidence_reports_models_left_out_of_a_partial_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = self.audit_evidence(root)
+            policy = receipt["policy"]
+            policy["models"]["other"] = policy["models"]["example"]
+            receipt["metadata_inputs"]["assurance.json"] = self.rewrite(
+                root, "inputs/assurance.json", json.dumps(policy)
+            )
+            receipt["unselected_models"] = ["other"]
+            self.rewrite(root, "assurance.json", json.dumps(receipt))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = main(["verify-evidence", str(root / "assurance.json")])
+            self.assertEqual(code, 0)
+            self.assertIn("not selected: other", output.getvalue())
+
+    def test_partial_audit_from_the_command_line_verifies_and_names_what_it_left_out(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            (project / "protocols").mkdir(parents=True)
+            (project / "protocols/example.spthy").write_text(AUDITED_SOURCE)
+            claims = {"executable": "verified", "origin": "verified", "auth": "verified"}
+            experiment = {
+                "id": "remove-check",
+                "remove_action": {"rule": "Receive", "predicate": "Eq"},
+                "must_break": ["auth"],
+            }
+            models = [
+                {
+                    "id": name,
+                    "path": "protocols/example.spthy",
+                    "cases": [{"id": "reference", "defines": [], "expect": claims}],
+                }
+                for name in ("example", "second")
+            ]
+            policy = {"witnesses": ["executable"], "experiments": [experiment]}
+            (project / "suite.json").write_text(json.dumps({"schema": 1, "models": models}))
+            (project / "assurance.json").write_text(
+                json.dumps({"schema": 1, "models": {"example": policy, "second": policy}})
+            )
+            (project / "toolchain.json").write_bytes(
+                (proofctl.CODE_ROOT / "toolchain.json").read_bytes()
+            )
+            # The project's own tools come before those of a bootstrapped checkout.
+            for tool, body in (
+                ("maude/maude", "print('3.5.1')"),
+                ("bin/tamarin-prover", STUB_PROVER),
+            ):
+                executable = project / ".tools" / tool
+                executable.parent.mkdir(parents=True)
+                executable.write_text(f"#!{sys.executable}\n{body}\n")
+                executable.chmod(0o755)
+
+            def tamarium(*arguments: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(proofctl.CODE_ROOT / "proofctl.py"), *arguments],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            output = root / "audit"
+            common = ("--project", str(project), "--output", str(output))
+            audit = tamarium("audit", "--model", "example", *common)
+            self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+            verified = tamarium("verify-evidence", str(output / "assurance.json"))
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+            self.assertIn("(1 models, 1 experiments; not selected: second)", verified.stdout)
 
     def test_verify_evidence_cli_supports_mutation_audit_receipt(self):
         with tempfile.TemporaryDirectory() as directory:

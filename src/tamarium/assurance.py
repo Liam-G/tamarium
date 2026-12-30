@@ -165,6 +165,30 @@ def remove_action(source: str, selector: dict[str, str]) -> tuple[str, dict[str,
     }
 
 
+def auxiliary_lemmas(theory: str) -> list[str]:
+    """Return the lemmas that other proofs in the closed theory may rely on."""
+    found: list[str] = re.findall(
+        r"(?m)^lemma\s+(\w+)\s*\[[^\]]*\b(?:reuse|sources)\b[^\]]*\]", code_mask(theory)
+    )
+    return found
+
+
+def derive_mutant(
+    specification: dict[str, Any], canonical: str, original: str
+) -> tuple[str, str, dict[str, str]]:
+    """Apply one experiment; return the theory it starts from, the mutant and the record."""
+    source_form = specification.get("source_form", "closed")
+    selector = specification["remove_action"]
+    mutation_input = (
+        original_unconditional_source(original, selector["rule"])
+        if source_form == "original-unconditional"
+        else canonical
+    )
+    mutated, transformation = remove_action(mutation_input, selector)
+    transformation["source_form"] = source_form
+    return mutation_input, mutated, transformation
+
+
 def classify(
     reference: dict[str, Any],
     experiment: dict[str, Any],
@@ -251,22 +275,15 @@ def audit_model(
     canonical = reset_proofs((directory / model["id"] / "reference/proof.spthy").read_text())
     original = (directory / model["id"] / "reference/source.spthy").read_text()
     (directory / model["id"] / "baseline-reset.spthy").write_text(canonical)
-    auxiliary = re.findall(
-        r"(?m)^lemma\s+(\w+)\s*\[[^\]]*\b(?:reuse|sources)\b[^\]]*\]", code_mask(canonical)
-    )
+    auxiliary = auxiliary_lemmas(canonical)
     result["auxiliary_lemmas"] = auxiliary
     for specification in policy["experiments"]:
         folder = directory / model["id"] / specification["id"]
         folder.mkdir(parents=True, exist_ok=False)
         try:
-            source_form = specification.get("source_form", "closed")
-            mutation_input = (
-                original_unconditional_source(original, specification["remove_action"]["rule"])
-                if source_form == "original-unconditional"
-                else canonical
+            mutation_input, mutated, transformation = derive_mutant(
+                specification, canonical, original
             )
-            mutated, transformation = remove_action(mutation_input, specification["remove_action"])
-            transformation["source_form"] = source_form
         except ValueError as exc:
             result["experiments"].append(
                 {
@@ -285,7 +302,7 @@ def audit_model(
                 difflib.unified_diff(
                     mutation_input.splitlines(True),
                     mutated.splitlines(True),
-                    fromfile=f"baseline-{source_form}.spthy",
+                    fromfile=f"baseline-{transformation['source_form']}.spthy",
                     tofile="input.spthy",
                 )
             )
@@ -376,6 +393,9 @@ def audit_suite(
         "policy": policy,
         "results": results,
         "unassessed_models": unassessed,
+        "unselected_models": sorted(
+            set(policy["models"]) - {str(model["id"]) for model in selected}
+        ),
         "limitations": (
             "Selected mechanism-removal sensitivity only; no claim of protocol fidelity, "
             "mutation completeness or implementation security."

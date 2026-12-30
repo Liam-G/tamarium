@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tamarium import __version__
+from tamarium.tamarin_text import active_code
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 INFORMATION_URI = "https://github.com/Liam-G/tamarium"
@@ -153,6 +154,7 @@ def _case_source_uri(case: dict[str, Any]) -> str:
 
 
 def _load_case_source(case: dict[str, Any], report_path: Path | None) -> str | None:
+    """Return the retained theory with everything the prover did not read blanked out."""
     if report_path is None:
         return None
     artifacts = case.get("artifacts")
@@ -160,7 +162,11 @@ def _load_case_source(case: dict[str, Any], report_path: Path | None) -> str | N
         return None
     candidate = (report_path.resolve().parent / artifacts / "source.spthy").resolve()
     if candidate.is_relative_to(report_path.resolve().parent) and candidate.is_file():
-        return candidate.read_text(errors="replace")
+        source = candidate.read_text(errors="replace")
+        try:
+            return active_code(source, case.get("defines") or [])
+        except ValueError:
+            return source
     return None
 
 

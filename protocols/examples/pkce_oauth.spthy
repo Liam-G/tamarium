@@ -15,6 +15,15 @@ begin
 // - Ideal one-way hash h/1 models S256 (SHA-256) code_challenge derivation.
 // - Without PKCE verification (OMIT_PKCE_CHECK), an attacker who intercepts an
 //   honest client's authorization code can redeem it for an access token.
+//
+// Not covered by the security lemmas:
+// - pkce_code_interception and token_secrecy_for_honest_session speak only about
+//   codes issued for the challenge that the honest client created. AS_Issue_Code
+//   accepts any challenge from the network, so an attacker can also submit the
+//   honest cid with the hash of its own verifier, receive a code for that cid and
+//   redeem it with that verifier. That run satisfies every lemma below. PKCE does
+//   not prevent it: the authorization request itself needs integrity protection,
+//   which this model leaves out.
 builtins: hashing
 
 rule Client_Start_Auth:
